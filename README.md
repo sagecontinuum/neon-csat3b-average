@@ -50,15 +50,14 @@ To average different fields, list them with `--fields`. Each one is published as
 ```bash
 docker build -t neon-csat3b-average .
 mkdir test-run
-docker run -e PYWAGGLE_LOG_DIR=/tmp/test-run -v ./test-run:/tmp/test-run --rm --network host neon-csat3b-average
---registry-url url --registry-ip ip
+docker run -e PYWAGGLE_LOG_DIR=/tmp/test-run -v ./test-run:/tmp/test-run --rm --network host neon-csat3b-average --registry-url url
 ```
 
 **On a Sage node:**, with the mirror on the same machine. `--network host` lets `localhost:9094` reach it:
 
 ```bash
 docker build -t neon-csat3b-average .
-docker run --rm --network host neon-csat3b-average --registry-url url --registry-ip ip
+docker run --rm --network host neon-csat3b-average --registry-url url
 ```
 
 **On a Sage node (with pluginctl):**
@@ -66,7 +65,7 @@ docker run --rm --network host neon-csat3b-average --registry-url url --registry
 ```bash
 pluginctl build .
 pluginctl run -n neon-csat3b-average 10.31.81.1:5000/local/neon-csat3b-average:latest -- \
-  --registry-url url --registry-ip ip
+  --registry-url url
 ```
 
 ## Files
