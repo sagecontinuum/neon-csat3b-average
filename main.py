@@ -12,6 +12,7 @@ import sys
 import time
 from typing import List, Optional, Sequence
 
+from confluent_kafka import KafkaException
 from neon_sage_edge import (KafkaSettings, MessageDecoder, MirrorReader, RegistrySettings,
                             make_registry_client, show_notes)
 from waggle.plugin import Plugin
@@ -21,6 +22,11 @@ from averaging import WindowSummary, measurement_name, readings_table, require_f
 log = logging.getLogger("neon-csat3b-rolling-average")
 
 WIND_SPEEDS = "ux_wind_speed,uy_wind_speed,uz_wind_speed"
+
+
+class KafkaUnavailable(RuntimeError):
+    """Kafka couldn't be read. Unlike a problem with the data, this ends the plugin, with or
+    without --once: Sage reports a plugin as failed only when it exits with a non-zero status."""
 
 
 def comma_list(text: str) -> List[str]:
@@ -77,7 +83,10 @@ def connect(args: argparse.Namespace) -> MirrorReader:
 def compute(reader: MirrorReader, args: argparse.Namespace) -> List[WindowSummary]:
     """Read the latest readings and average them over the window."""
     lookback = args.window_minutes + args.lookback_margin_minutes
-    messages = reader.read_since(args.topic, minutes=lookback, max_messages=args.max_messages)
+    try:
+        messages = reader.read_since(args.topic, minutes=lookback, max_messages=args.max_messages)
+    except KafkaException as error:  # e.g. nothing listening at the address, or its name doesn't resolve
+        raise KafkaUnavailable(f"Couldn't read {args.topic} from Kafka at {args.kafka}: {error}") from error
     if messages.empty:
         log.warning("No messages on %s in the last %g minutes; nothing to publish.", args.topic, lookback)
         return []
@@ -105,24 +114,37 @@ def publish(plugin: Plugin, summaries: List[WindowSummary], args: argparse.Names
                  len(summary.averages))
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    args = parse_args(argv)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    for http_logger in ("httpx", "httpx2"):  # the registry client's HTTP library logs every request at INFO
-        logging.getLogger(http_logger).setLevel(logging.WARNING)
-    show_notes()  # print neon_sage_edge's notes, e.g. records it couldn't deserialize
+def run(args: argparse.Namespace) -> int:
+    """Publish a window now and then every --interval-minutes, or only once with --once.
+    Returns the exit status; raises KafkaUnavailable if Kafka can't be read."""
     with connect(args) as reader, Plugin() as plugin:
         while True:
             started = time.monotonic()
             try:
                 publish(plugin, compute(reader, args), args)
-            except Exception:  # a bad cycle (broker unreachable, unexpected data) must not end the plugin
+            except KafkaUnavailable:
+                raise
+            except Exception:  # any other bad cycle, e.g. unexpected data, must not end the plugin
                 log.exception("Couldn't publish this window.")
                 if args.once:
                     return 1
             if args.once:
                 return 0
             time.sleep(max(0.0, args.interval_minutes * 60 - (time.monotonic() - started)))
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    for http_logger in ("httpx", "httpx2"):  # the registry client's HTTP library logs every request at INFO
+        logging.getLogger(http_logger).setLevel(logging.WARNING)
+    show_notes()  # print neon_sage_edge's notes, e.g. records it couldn't deserialize
+    try:
+        return run(args)
+    except KafkaUnavailable as error:
+        reason = str(error)
+    log.error("%s", reason)
+    return 1
 
 
 if __name__ == "__main__":

@@ -1,0 +1,18 @@
+name: neon-csat3b-average-H01B
+plugins:
+- name: neon-csat3b-average
+  pluginSpec:
+    image: registry.sagecontinuum.org/iperezx/neon-csat3b-average:0.1.5
+    args:
+    - --once
+    - --kafka
+    - neon-kafka-mirror.default.svc.cluster.local:9094
+    - --registry-url
+    - https://schemaregistry.cper.eng.neoninternal.org
+nodeTags: []
+nodes:
+  H01B: null
+scienceRules:
+- 'schedule(neon-csat3b-average): cronjob("neon-csat3b-average", "*/30 * * * *")'
+successCriteria:
+- WallClock(1d)
