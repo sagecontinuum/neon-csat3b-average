@@ -2,7 +2,7 @@ name: neon-csat3b-average-H01B
 plugins:
 - name: neon-csat3b-average
   pluginSpec:
-    image: registry.sagecontinuum.org/iperezx/neon-csat3b-average:0.1.5
+    image: registry.sagecontinuum.org/iperezx/neon-csat3b-average:0.1.6
     args:
     - --once
     - --kafka

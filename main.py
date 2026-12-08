@@ -13,8 +13,9 @@ import time
 from typing import List, Optional, Sequence
 
 from confluent_kafka import KafkaException
+from confluent_kafka.schema_registry import SchemaRegistryClient
 from neon_sage_edge import (KafkaSettings, MessageDecoder, MirrorReader, RegistrySettings,
-                            make_registry_client, show_notes)
+                            override_host, show_notes)
 from waggle.plugin import Plugin
 
 from averaging import WindowSummary, measurement_name, readings_table, require_fields, summarize
@@ -22,11 +23,19 @@ from averaging import WindowSummary, measurement_name, readings_table, require_f
 log = logging.getLogger("neon-csat3b-rolling-average")
 
 WIND_SPEEDS = "ux_wind_speed,uy_wind_speed,uz_wind_speed"
+# Each schema registry request gives up after 10 s, with one retry. The client's defaults are
+# no timeout and 3 retries, and it goes through them again for every record it can't decode.
+REGISTRY_LIMITS = {"timeout": 10, "max.retries": 1}
 
 
-class KafkaUnavailable(RuntimeError):
-    """Kafka couldn't be read. Unlike a problem with the data, this ends the plugin, with or
-    without --once: Sage reports a plugin as failed only when it exits with a non-zero status."""
+class Unavailable(RuntimeError):
+    """Kafka or the schema registry couldn't be reached. Unlike a problem with the data, this ends
+    the plugin, with or without --once: Sage reports a plugin as failed only when it exits with a
+    non-zero status."""
+
+
+class NothingToAverage(Exception):
+    """The window had no values to average, e.g. because no recent messages reached Kafka."""
 
 
 def comma_list(text: str) -> List[str]:
@@ -70,12 +79,27 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     return args
 
 
+def registry_client(registry: RegistrySettings) -> Optional[SchemaRegistryClient]:
+    """A client for the schema registry, if one is set. It's tried once here, so that a registry
+    that can't be reached fails the run at once, instead of slowly for every record read."""
+    if not registry.enabled:
+        return None
+    if registry.ip:
+        override_host(registry.host, registry.ip)
+    client = SchemaRegistryClient({**registry.client_config(), **REGISTRY_LIMITS})
+    try:
+        client.get_subjects()
+    except Exception as error:
+        raise Unavailable(f"Couldn't reach the schema registry at {registry.url}: {error}") from error
+    return client
+
+
 def connect(args: argparse.Namespace) -> MirrorReader:
     """A reader for the mirror, deserializing values through the registry if one is set."""
     kafka = dataclasses.replace(KafkaSettings.from_env(), bootstrap_servers=args.kafka)
     registry = RegistrySettings(url=args.registry_url, ip=args.registry_ip,
                                 value_format=args.value_format or ("avro" if args.registry_url else "string"))
-    decoder = MessageDecoder.from_settings(registry, make_registry_client(registry))
+    decoder = MessageDecoder.from_settings(registry, registry_client(registry))
     log.info("Reading %s from %s; schema registry: %s", args.topic, kafka.describe(), registry.describe())
     return MirrorReader.connect(kafka, decoder)
 
@@ -86,13 +110,15 @@ def compute(reader: MirrorReader, args: argparse.Namespace) -> List[WindowSummar
     try:
         messages = reader.read_since(args.topic, minutes=lookback, max_messages=args.max_messages)
     except KafkaException as error:  # e.g. nothing listening at the address, or its name doesn't resolve
-        raise KafkaUnavailable(f"Couldn't read {args.topic} from Kafka at {args.kafka}: {error}") from error
+        raise Unavailable(f"Couldn't read {args.topic} from Kafka at {args.kafka}: {error}") from error
     if messages.empty:
-        log.warning("No messages on %s in the last %g minutes; nothing to publish.", args.topic, lookback)
-        return []
+        raise NothingToAverage(f"no messages on {args.topic} in the last {lookback:g} minutes")
     table = readings_table(messages, args.time_field)
     require_fields(table, args.fields)
-    return summarize(table, args.time_field, args.window_minutes, args.fields, group_by=args.group_by)
+    summaries = summarize(table, args.time_field, args.window_minutes, args.fields, group_by=args.group_by)
+    if not any(summary.averages for summary in summaries):
+        raise NothingToAverage(f"no values for {', '.join(args.fields)} in the latest window")
+    return summaries
 
 
 def publish(plugin: Plugin, summaries: List[WindowSummary], args: argparse.Namespace) -> None:
@@ -116,14 +142,18 @@ def publish(plugin: Plugin, summaries: List[WindowSummary], args: argparse.Names
 
 def run(args: argparse.Namespace) -> int:
     """Publish a window now and then every --interval-minutes, or only once with --once.
-    Returns the exit status; raises KafkaUnavailable if Kafka can't be read."""
+    Returns the exit status; raises Unavailable if Kafka or the schema registry can't be reached."""
     with connect(args) as reader, Plugin() as plugin:
         while True:
             started = time.monotonic()
             try:
                 publish(plugin, compute(reader, args), args)
-            except KafkaUnavailable:
+            except Unavailable:
                 raise
+            except NothingToAverage as error:  # without --once, the next window may have data again
+                log.error("Nothing to publish: %s.", error)
+                if args.once:
+                    return 1
             except Exception:  # any other bad cycle, e.g. unexpected data, must not end the plugin
                 log.exception("Couldn't publish this window.")
                 if args.once:
@@ -141,7 +171,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     show_notes()  # print neon_sage_edge's notes, e.g. records it couldn't deserialize
     try:
         return run(args)
-    except KafkaUnavailable as error:
+    except Unavailable as error:
         reason = str(error)
     log.error("%s", reason)
     return 1
